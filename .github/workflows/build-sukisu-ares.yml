@@ -1,0 +1,103 @@
+name: Build Kernel with SukiSU-Nova (ares-r-oss)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sukisu_branch:
+        description: "SukiSU-Nova 分支（如 main 或 builtin）"
+        required: true
+        default: "builtin"
+      defconfig_name:
+        description: "arch/arm64/configs 下的 defconfig 文件名"
+        required: true
+        default: "ares_user_defconfig"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    env:
+      ARCH: arm64
+      SUBARCH: arm64
+      KERNEL_REPO: https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git
+      KERNEL_BRANCH: ares-r-oss
+      SUKISU_REPO: https://github.com/SukiSU-Nova/SukiSU-Nova.git
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex git libssl-dev \
+            libelf-dev libxml2-utils make python3 python-is-python3 \
+            unzip zip zstd clang lld llvm
+
+      - name: Clone kernel source (ares-r-oss)
+        run: |
+          git clone --depth=1 -b "${{ env.KERNEL_BRANCH }}" "${{ env.KERNEL_REPO }}" kernel
+          cd kernel
+          ls -la arch/arm64/configs/ | grep -iE "ares|mt6891|xiaomi" || true
+
+      - name: Integrate SukiSU-Nova
+        run: |
+          cd kernel
+          # 优先尝试仓库自带或 SukiSU-Nova 脚本接入（如遇网络或脚本路径变更，可直接 git clone 到 drivers/kernelsu）
+          if [ -f "kernel/setup.sh" ]; then
+            bash kernel/setup.sh "${{ github.event.inputs.sukisu_branch }}"
+          else
+            curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/${{ github.event.inputs.sukisu_branch }}/kernel/setup.sh" | bash -s "${{ github.event.inputs.sukisu_branch }}"
+          fi
+
+      - name: Configure defconfig & KSU options
+        run: |
+          cd kernel
+          DEFCONFIG="${{ github.event.inputs.defconfig_name }}"
+          if [ ! -f "arch/arm64/configs/$DEFCONFIG" ]; then
+            echo "未找到 arch/arm64/configs/$DEFCONFIG，请检查可用配置："
+            ls arch/arm64/configs/
+            exit 1
+          fi
+
+          make -j$(nproc) O=out ARCH=arm64 CC=clang LD=ld.lld "$DEFCONFIG"
+          ./scripts/config --file out/.config \
+            -e CONFIG_KPROBES \
+            -e CONFIG_EXT4_FS \
+            -e CONFIG_KSU
+
+          make -j$(nproc) O=out ARCH=arm64 CC=clang LD=ld.lld olddefconfig
+
+      - name: Build kernel Image
+        run: |
+          cd kernel
+          make -j$(nproc) O=out ARCH=arm64 \
+            CC=clang \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            2>&1 | tee build.log
+
+          ls -lh out/arch/arm64/boot/Image*
+
+      - name: Package AnyKernel3 zip
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git anykernel3
+          rm -rf anykernel3/.git anykernel3/.github
+          cp kernel/out/arch/arm64/boot/Image anykernel3/Image
+          # 如需 dtbo 或 dtb，可根据实际编译产物复制到 anykernel3/
+          [ -f kernel/out/arch/arm64/boot/dtbo.img ] && cp kernel/out/arch/arm64/boot/dtbo.img anykernel3/
+
+          cd anykernel3
+          zip -r9 "../SukiSU-Nova-ares-${{ github.run_number }}.zip" . -x '*.git*'
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ares-sukisu-kernel-${{ github.run_number }}
+          path: |
+            SukiSU-Nova-ares-*.zip
+            kernel/build.log
